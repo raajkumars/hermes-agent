@@ -24,9 +24,14 @@ from hermes_cli import kanban_specify as spec
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
+    db_path = home / "kanban.db"
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # Pin the DB explicitly: dispatcher-spawned test runs inherit the live
+    # HERMES_KANBAN_DB, which otherwise outranks the temporary HERMES_HOME.
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    kb.init_db()
+    kb.init_db(db_path)
     return home
 
 
