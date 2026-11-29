@@ -49,6 +49,11 @@ def github(tmp_path, monkeypatch):
                 value = [[]]
             elif "/pulls/" in self.path:
                 value = {"head": {"sha": sha}, "base": {"ref": "main"}, "state": "open"}
+            elif "/git/ref/review/" in self.path:
+                if state.get("ref_error"):
+                    self.send_error(503)
+                    return
+                value = {"object": {"type": "commit", "sha": state.get("ref_head", sha)}}
             else:
                 self.send_error(404)
                 return
@@ -112,6 +117,46 @@ def test_pr_completion_requires_current_required_evidence(github):
         local = kb.create_task(conn, title="local", completion_contract="local-only")
         assert kb.complete_task(conn, local, summary="https://github.com/acme/repo/pull/7 is background context")
         assert len(github["requests"]) == before
+
+
+@pytest.mark.linux_only
+def test_repo_contract_accepts_only_exact_read_back_review_ref(github):
+    with connect() as conn:
+        implementation = kb.create_task(conn, title="Implement", completion_contract="local-only")
+        head = "a" * 40
+        review_ref = f"refs/review/{implementation}/{head[:12]}"
+
+        accepted = kb.create_task(conn, title="Review ref", completion_contract="acme/repo")
+        assert kb.complete_task(conn, accepted, result="done", metadata={
+            "review_ref": review_ref, "head_sha": head,
+        })
+        task = kb.get_task(conn, accepted)
+        assert task is not None
+        assert task.status == "done"
+        assert task.completion_contract == "acme/repo"
+        receipt = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' ORDER BY id DESC",
+            (accepted,),
+        ).fetchone()[0])
+        assert receipt["ok"] is True
+        assert receipt["classification"] == "review_ref"
+        assert receipt["head_sha"] == head
+        assert receipt["review_ref"] == review_ref
+
+        for fault in ("mismatch", "api"):
+            github.pop("ref_head", None)
+            github.pop("ref_error", None)
+            if fault == "mismatch":
+                github["ref_head"] = "b" * 40
+            else:
+                github["ref_error"] = True
+            refused = kb.create_task(conn, title=fault, completion_contract="acme/repo")
+            assert not kb.complete_task(conn, refused, result="done", metadata={
+                "review_ref": review_ref, "head_sha": head,
+            })
+            refused_task = kb.get_task(conn, refused)
+            assert refused_task is not None
+            assert refused_task.status != "done"
 
 
 @pytest.mark.linux_only

@@ -12,6 +12,8 @@ from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+_REVIEW_REF = re.compile(r"refs/review/(t_[0-9a-f]{8})/([0-9a-f]{12})")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def validate_contract(value: str | None) -> str:
@@ -159,6 +161,47 @@ def collect_acceptance(contract: str, published_pr: str | None) -> dict:
         # Never persist gh stderr (credentials/host details); the failed phase is actionable.
         receipt.update(classification="infra", detail="GitHub acceptance evidence unavailable or incomplete; check gh authentication/API access and retry.")
         return receipt
+
+
+def collect_review_ref_acceptance(repo: str, review_ref: str, head_sha: str) -> dict:
+    """Read back an immutable review ref and require its exact reviewed commit."""
+    receipt = {
+        "ok": False,
+        "classification": "missing",
+        "head_sha": head_sha,
+        "pr_url": None,
+        "review_ref": review_ref,
+        "checks": [],
+        "recovery": (
+            "Correct metadata.review_ref/head_sha or restore GitHub API access, then retry "
+            "completion. Use kanban_block if human input is needed; receipts remain on the "
+            "task event log."
+        ),
+    }
+    match = _REVIEW_REF.fullmatch(review_ref)
+    if not match or not _FULL_SHA.fullmatch(head_sha) or match[2] != head_sha[:12]:
+        receipt["detail"] = "review_ref and head_sha must identify the same exact commit."
+        return receipt
+    try:
+        remote = _api(f"repos/{repo}/git/ref/{quote(review_ref.removeprefix('refs/'), safe='/')}")
+        target = remote["object"]
+        if target.get("type") != "commit" or target.get("sha") != head_sha:
+            receipt.update(
+                classification="stale",
+                detail="GitHub review_ref does not resolve to metadata.head_sha.",
+            )
+            return receipt
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
+        receipt.update(
+            classification="infra",
+            detail=(
+                "GitHub review_ref evidence unavailable or incomplete; check gh "
+                "authentication/API access and retry."
+            ),
+        )
+        return receipt
+    receipt.update(ok=True, classification="review_ref")
+    return receipt
 
 
 def fetch_pr_review_state(pr_url: str) -> dict:
