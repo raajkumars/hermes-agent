@@ -219,7 +219,7 @@ def test_profile_scoped_garbled_replay_uses_configured_fallback(tmp_path, monkey
     config = tmp_path / "config.yaml"
     config.write_text(
         "model:\n  provider: openrouter\n  default: nvidia/nemotron-3-nano-30b-a3b:free\n"
-        "fallback_model:\n  - provider: claude-subscription\n    model: claude-sonnet-5\n"
+        "fallback_model:\n  - provider: openrouter\n    model: meta-llama/llama-3.3-70b-instruct\n"
         "  - provider: nous\n    model: stepfun/step-3.7-flash:free\n",
         encoding="utf-8",
     )
@@ -228,7 +228,7 @@ def test_profile_scoped_garbled_replay_uses_configured_fallback(tmp_path, monkey
 
     configured = load_config()
     assert configured["fallback_model"][0] == {
-        "provider": "claude-subscription", "model": "claude-sonnet-5"
+        "provider": "openrouter", "model": "meta-llama/llama-3.3-70b-instruct"
     }
 
     with (
@@ -244,14 +244,12 @@ def test_profile_scoped_garbled_replay_uses_configured_fallback(tmp_path, monkey
         )
     fallback_client = MagicMock()
     fallback_client.api_key = "fallback-key"
-    fallback_client.base_url = "https://api.anthropic.com"
+    fallback_client.base_url = "https://openrouter.ai/api/v1"
     fallback_client._custom_headers = None
     fallback_client.default_headers = None
     calls = []
 
-    def response(content, *, anthropic=False):
-        if anthropic:
-            return SimpleNamespace(content=[SimpleNamespace(type="text", text=content)], stop_reason="end_turn", usage=None)
+    def response(content):
         return SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content=content, tool_calls=None), finish_reason="stop")],
             model="test", usage=None,
@@ -262,7 +260,7 @@ def test_profile_scoped_garbled_replay_uses_configured_fallback(tmp_path, monkey
         return (
             response(_REAL_GARBLED_SAMPLES[0])
             if len(calls) == 1
-            else response("Fallback answer completed.", anthropic=True)
+            else response("Fallback answer completed.")
         )
 
     with (
@@ -270,7 +268,7 @@ def test_profile_scoped_garbled_replay_uses_configured_fallback(tmp_path, monkey
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
-        patch("agent.auxiliary_client.resolve_provider_client", return_value=(fallback_client, "claude-sonnet-5")),
+        patch("agent.auxiliary_client.resolve_provider_client", return_value=(fallback_client, "meta-llama/llama-3.3-70b-instruct")),
         patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda model, _provider: model),
         patch("agent.model_metadata.get_model_context_length", return_value=200000),
     ):
@@ -280,7 +278,7 @@ def test_profile_scoped_garbled_replay_uses_configured_fallback(tmp_path, monkey
     assert result["final_response"] == "Fallback answer completed."
     assert calls == [
         ("openrouter", "nvidia/nemotron-3-nano-30b-a3b:free"),
-        ("claude-subscription", "claude-sonnet-5"),
+        ("openrouter", "meta-llama/llama-3.3-70b-instruct"),
     ]
     assert "Degenerate provider response detected" in caplog.text
     assert "digest=" in caplog.text
