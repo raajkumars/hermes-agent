@@ -59,6 +59,44 @@ def test_default_file_search_runs_one_bounded_unsorted_rg_command():
     assert "head -n 3" in env.rg_commands[0]
 
 
+def test_file_search_splits_alternatives_and_wraps_only_bare_names():
+    env = RecordingEnvironment()
+    ops = ShellFileOperations(env)
+
+    result = ops.search(
+        "config|*.toml|file?.py|name[0-9].txt", path="/repo", target="files"
+    )
+
+    assert result.error is None
+    command = env.rg_commands[0]
+    assert "-g '*config*'" in command
+    assert "-g '*.toml'" in command
+    assert "-g 'file?.py'" in command
+    assert "-g 'name[0-9].txt'" in command
+
+
+def test_file_search_find_fallback_ors_effective_globs(monkeypatch):
+    env = RecordingEnvironment()
+
+    def execute(command, **kwargs):
+        env.commands.append(command)
+        if command.startswith("test -e "):
+            return {"output": "exists\n", "returncode": 0}
+        if command.startswith("set -o pipefail; find "):
+            return {"output": "", "returncode": 0}
+        return {"output": "", "returncode": 1}
+
+    env.execute = execute
+    ops = ShellFileOperations(env)
+    monkeypatch.setattr(ops, "_has_command", lambda command: command == "find")
+
+    result = ops.search("config|*.toml", path="/repo", target="files")
+
+    assert result.error is None
+    find_command = next(command for command in env.commands if command.startswith("set -o pipefail; find "))
+    assert "\\( -name '*config*' -o -name '*.toml' \\)" in find_command
+
+
 @pytest.mark.parametrize("engine", ["rg", "find"])
 def test_bounded_filename_total_is_serialized_as_a_lower_bound(engine, monkeypatch):
     conceptual_files = [f"/repo/file-{index:03}.py" for index in range(200)]

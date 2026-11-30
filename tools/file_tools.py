@@ -24,6 +24,7 @@ from tools.binary_extensions import has_binary_extension
 from tools.skill_provenance import is_background_review
 from tools.file_operations import (
     ShellFileOperations, normalize_read_pagination, normalize_search_pagination)
+from tools.file_operations_search import effective_filename_globs
 from tools.file_operations_common import DEFAULT_READ_LIMIT, count_conflict_blocks
 from tools import file_state
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -1080,13 +1081,23 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 f"You have run this exact search {count} times consecutively. "
                 "The results have not changed. Use the information you already have.")
 
+        if target == "files":
+            result_dict["_hint"] = (
+                "Effective file globs: "
+                f"{json.dumps(effective_filename_globs(pattern), ensure_ascii=False)}."
+            )
+
         # Structured like ``_warning`` above: text appended after the JSON
         # breaks every json.loads consumer (execute_code RPC, strict tool-message
         # providers) — #90322.
         if result_dict.get("truncated"):
-            result_dict["_hint"] = (
+            pagination_hint = (
                 f"Results truncated. Use offset={offset + limit} to see more, "
                 "or narrow with a more specific pattern or file_glob."
+            )
+            result_dict["_hint"] = (
+                f"{result_dict['_hint']} {pagination_hint}"
+                if "_hint" in result_dict else pagination_hint
             )
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
@@ -1247,7 +1258,7 @@ SEARCH_FILES_SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {
-            "pattern": {"type": "string", "description": "Regex pattern for content search, or glob pattern (e.g., '*.py') for file search"},
+            "pattern": {"type": "string", "description": "Regex for content search; for file search, '|' separates glob alternatives and bare terms match as basename substrings."},
             "target": {"type": "string", "enum": ["content", "files"], "description": "'content' searches inside file contents, 'files' searches for files by name", "default": "content"},
             "path": {"type": "string", "description": "Directory or file to search in (default: current working directory)", "default": "."},
             "file_glob": {"type": "string", "description": "Filter files by pattern in grep mode (e.g., '*.py' to only search Python files)"},

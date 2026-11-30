@@ -444,6 +444,41 @@ class TestSearchHints:
         parsed = json.loads(raw)
         assert "offset=100" in parsed["_hint"]
 
+    @patch("tools.file_tools._get_file_ops")
+    def test_file_search_hint_lists_effective_globs_on_zero_matches(self, mock_get):
+        mock_ops = MagicMock()
+        result_obj = MagicMock()
+        result_obj.matches = []
+        result_obj.to_dict.return_value = {"total_count": 0}
+        mock_ops.search.return_value = result_obj
+        mock_get.return_value = mock_ops
+
+        from tools.file_tools import search_tool
+        parsed = json.loads(search_tool(
+            pattern="config|*.toml|file?.py|name[0-9].txt", target="files"
+        ))
+
+        assert parsed["total_count"] == 0
+        assert parsed["_hint"] == (
+            'Effective file globs: ["*config*", "*.toml", "file?.py", '
+            '"name[0-9].txt"].'
+        )
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_content_search_pattern_and_hint_behavior_are_unchanged(self, mock_get):
+        mock_ops = MagicMock()
+        result_obj = MagicMock()
+        result_obj.matches = []
+        result_obj.to_dict.return_value = {"total_count": 0}
+        mock_ops.search.return_value = result_obj
+        mock_get.return_value = mock_ops
+
+        from tools.file_tools import search_tool
+        parsed = json.loads(search_tool(pattern="foo|bar", target="content"))
+
+        assert "_hint" not in parsed
+        assert mock_ops.search.call_args.kwargs["pattern"] == "foo|bar"
+
 
 # ---------------------------------------------------------------------------
 # PATCH_SCHEMA shape tests (issue #15524)

@@ -22,6 +22,18 @@ from tools.file_operations_common import ExecuteResult, SearchMatch, SearchResul
 _MACOS_TCC_PROTECTED_HOME_DIRS = (
     "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures",
 )
+_FILENAME_GLOB_METACHARACTERS = "*?["
+
+
+def effective_filename_globs(pattern: str) -> List[str]:
+    """Return basename globs for every ``|``-separated file-search alternative."""
+    globs: List[str] = []
+    for alternative in pattern.split("|"):
+        basename_pattern = alternative if "/" not in alternative else alternative.rsplit("/", 1)[-1]
+        if not any(character in basename_pattern for character in _FILENAME_GLOB_METACHARACTERS):
+            basename_pattern = f"*{basename_pattern}*"
+        globs.append(basename_pattern)
+    return globs
 
 
 def _macos_protected_search_exclusions(
@@ -660,8 +672,7 @@ class SearchMixin:
         """Search for files by name (glob-like) across one or more roots: rg --files,
         else a bounded find. ``order``: "discovery" (fast, bounded) or "modified"
         (exact global newest-first; needs rg 14+ or GNU find)."""
-        search_pattern = pattern if (not pattern.startswith('**/') and '/' not in pattern) \
-            else pattern.split('/')[-1]
+        search_patterns = effective_filename_globs(pattern)
         roots = [path] if isinstance(path, str) else path
         if not roots:
             return SearchResult(error="File search requires at least one search root in 'path'.")
@@ -679,7 +690,7 @@ class SearchMixin:
             if not _acquire_filename_search_roots(keys):
                 return SearchResult(error=_ADMISSION_INTERRUPTED_ERROR)
             try:
-                return self._search_files_rg(search_pattern, path, limit, offset, order,
+                return self._search_files_rg(search_patterns, path, limit, offset, order,
                                              rg_executable=rg_executable)
             finally:
                 _release_filename_search_roots(keys)
@@ -713,8 +724,13 @@ class SearchMixin:
         # same argument (#116270). Following the operand inside the command is also what
         # covers a link that only exists on the execution host (SSH/container), with no
         # probe of its own.
+        name_terms = " -o ".join(
+            f"-name {self._escape_shell_arg(search_pattern)}"
+            for search_pattern in search_patterns
+        )
+        name_expression = name_terms if len(search_patterns) == 1 else f"\\( {name_terms} \\)"
         base = (f"find -H {' '.join(q_roots)}{protected_prune}{hidden_prune} -type f "
-                f"! -name '.*' -name {self._escape_shell_arg(search_pattern)}")
+                f"! -name '.*' {name_expression}")
         if order == "modified":
             cmd = "set -o pipefail; " + base + f" -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n {fetch_limit}"
         else:
@@ -756,13 +772,11 @@ class SearchMixin:
             files=raw_files[offset:offset + limit], total_count=len(raw_files),
             truncated=len(raw_files) > offset + limit or bool(limit_reason), limit_reason=limit_reason)
 
-    def _search_files_rg(self, pattern: str, path: str | List[str], limit: int, offset: int,
+    def _search_files_rg(self, patterns: List[str], path: str | List[str], limit: int, offset: int,
                          order: str = "discovery", rg_executable: Optional[str] = None) -> SearchResult:
         """File-name search via ``rg --files`` (respects .gitignore, skips hidden dirs,
         parallel walk). Discovery order stays bounded and fast; exact modification-time
         ordering is explicit because it scans globally."""
-        # Wrap bare names so -g matches at any depth (equivalent to find -name).
-        glob_pattern = f"*{pattern}" if ('/' not in pattern and not pattern.startswith('*')) else pattern
         roots = [path] if isinstance(path, str) else path
         fetch_limit = limit + offset + 1
         effective_exclusions = self._effective_macos_search_exclusions(roots)
@@ -797,8 +811,11 @@ class SearchMixin:
         sort_arg = " --sortr=modified" if order == "modified" else ""
         root_args = " ".join(self._escape_native_tool_arg(root) for root in command_roots)
         cd_prefix = f"cd {self._escape_shell_arg(scoped_common)} && " if scoped_common else ""
+        glob_args = " ".join(
+            f"-g {self._escape_shell_arg(glob_pattern)}" for glob_pattern in patterns
+        )
         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
-        rg_cmd = (f"{rg} --files{sort_arg} -g {self._escape_shell_arg(glob_pattern)}"
+        rg_cmd = (f"{rg} --files{sort_arg} {glob_args}"
                   f"{exclusion_args} -- {root_args}")
         result = self._run_rg_bounded([rg_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
                                       shell_prefix=f"set -o pipefail; {cd_prefix}")
