@@ -137,9 +137,11 @@ from pathlib import Path
 import hermes_constants as hc
 
 profiles, ready, go = sys.argv[1:4]
+_real_prune = hc.prune_profile_scratch_dirs
 
 def _slow_prune(root):
     time.sleep(2.0)
+    _real_prune(root)
     return 1
 
 def _slow(fn):
@@ -165,7 +167,11 @@ def test_profile_scratch_janitor_admits_exactly_one_concurrent_process(tmp_path)
     import hermes_constants
 
     profiles = tmp_path / "profiles"
-    profiles.mkdir()
+    stale = profiles / "active" / "cache" / "scratch" / "stale"
+    stale.mkdir(parents=True)
+    (profiles / "active" / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+    ancient = time.time() - 100 * 3600
+    os.utime(stale, (ancient, ancient))
     go = tmp_path / "go"
     repo = str(Path(hermes_constants.__file__).resolve().parent)
     env = {**os.environ, "PYTHONPATH": repo + os.pathsep + os.environ.get("PYTHONPATH", "")}
@@ -189,6 +195,7 @@ def test_profile_scratch_janitor_admits_exactly_one_concurrent_process(tmp_path)
         results.append(int(out.strip()))
 
     assert sorted(results) == [0] * 7 + [1]
+    assert not stale.exists()
 
 
 def test_profile_scratch_janitor_reruns_after_expired_or_future_stamp(tmp_path, monkeypatch):
