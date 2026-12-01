@@ -639,7 +639,7 @@ class Task:
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
-
+    due_time: Optional[int] = None            # epoch when a scheduled task is due
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
         g = lambda col, default=None: _lossy_text(_row_get(row, col, default))
@@ -665,7 +665,7 @@ _TASK_REQUIRED_COLUMNS = (
     "id", "title", "body", "assignee", "status", "priority", "created_by",
     "workspace_kind", "workspace_path", "claim_lock",
 )
-_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at")
+_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "due_time", "last_heartbeat_at")
 # Later-added columns read as NULL when absent from the row.
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
@@ -794,7 +794,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- deterministic branch name instead of a random wt/<task-id> fallback.
     project_id           TEXT,
     claim_lock           TEXT,
-    claim_expires        INTEGER,
+    claim_expires        INTEGER, due_time INTEGER,
     tenant               TEXT,
     result               TEXT,
     idempotency_key      TEXT,
@@ -3823,15 +3823,14 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None,
+    due_time: Any = None, expected_run_id: Optional[int] = None,
 ) -> bool:
-    """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
-    until ``unblock_task`` re-gates it."""
+    """Park in ``scheduled`` with an optional timestamp for automatic release."""
     with write_txn(conn):
-        params: list[Any] = [task_id]
+        params: list[Any] = [_to_epoch(due_time), task_id]
         sql = """
             UPDATE tasks
-               SET status       = 'scheduled',
+               SET status       = 'scheduled', due_time = ?,
                    claim_lock   = NULL,
                    claim_expires= NULL,
                    worker_pid   = NULL
