@@ -8,8 +8,9 @@ instead of exiting.
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from agent.delegation_context import owned_kanban_task
 
@@ -47,17 +48,64 @@ def _tool_call_name(tc: Any) -> str:
     return str((getattr(fn, "name", "") if fn is not None else getattr(tc, "name", "")) or "")
 
 
+def _normalize_tool_name(name: Any) -> str:
+    """Strip an MCP server prefix while leaving native tool names unchanged."""
+    value = str(name or "")
+    prefix, separator, normalized = value.partition("__")
+    if prefix != "mcp" or not separator:
+        return value
+    server, separator, tool_name = normalized.partition("__")
+    return tool_name if server and separator and tool_name else value
+
+
+def _successful_tool_result(content: Any) -> bool:
+    """Return whether content is an unambiguous successful lifecycle result."""
+    payload = content
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            return False
+    return isinstance(payload, Mapping) and payload.get("ok") is True and "error" not in payload
+
+
+def _matched_terminal_results(messages: Iterable[dict] | None) -> list[Any]:
+    """Return terminal results matched to assistant calls by id, or by name when id-less."""
+    call_names_by_id: dict[str, str] = {}
+    called_names: set[str] = set()
+    results: list[Any] = []
+
+    for msg in filter(lambda item: isinstance(item, dict), messages or ()):
+        if msg.get("role") == "assistant":
+            for tool_call in msg.get("tool_calls") or ():
+                name = _normalize_tool_name(_tool_call_name(tool_call))
+                if name not in _TERMINAL_KANBAN_TOOLS:
+                    continue
+                called_names.add(name)
+                call_id = tool_call.get("id") if isinstance(tool_call, dict) else getattr(tool_call, "id", None)
+                if call_id:
+                    call_names_by_id[str(call_id)] = name
+            continue
+
+        if msg.get("role") != "tool":
+            continue
+
+        call_id = msg.get("tool_call_id")
+        if call_id:
+            name = call_names_by_id.get(str(call_id), "")
+        else:
+            name = _normalize_tool_name(msg.get("name") or msg.get("tool_name"))
+            if name not in called_names:
+                name = ""
+        if name in _TERMINAL_KANBAN_TOOLS:
+            results.append(msg.get("content"))
+
+    return results
+
+
 def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
-    """True if this conversation already invoked a terminal kanban tool."""
-    for msg in filter(lambda m: isinstance(m, dict), messages or ()):
-        role = msg.get("role")
-        if role == "assistant" and any(
-            _tool_call_name(tc) in _TERMINAL_KANBAN_TOOLS for tc in msg.get("tool_calls") or []
-        ):
-            return True
-        if role == "tool" and str(msg.get("name") or "") in _TERMINAL_KANBAN_TOOLS:
-            return True
-    return False
+    """True only when a matched terminal tool result reports JSON success."""
+    return any(_successful_tool_result(content) for content in _matched_terminal_results(messages))
 
 
 def build_kanban_stop_nudge(
