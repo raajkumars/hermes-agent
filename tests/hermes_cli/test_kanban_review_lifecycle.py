@@ -706,6 +706,84 @@ def test_active_pr_guard_lifts_for_implementer_after_changes_requested(
         assert kbd.check_respawn_guard(conn, done_id) == "recent_success"
 
 
+def test_active_pr_guard_lifts_on_same_second_tie_with_changes_requested(
+    kanban_home: Path,
+) -> None:
+    """#111910 follow-up: the PR-URL comment and the changes_requested event
+    it produces are frequently two separate single-row transactions (a
+    reviewer's comment, then a separate ``request_changes`` call) that race
+    the same wall-clock second. Second-granularity timestamps can't order
+    them, so a tie must still count as a handoff -- the prior "strictly
+    after" rule made the exemption unreachable for this common shape and the
+    card stayed guarded (active_pr) forever even though changes were
+    genuinely requested."""
+    pr_url = "https://github.com/example/repo/pull/44"
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="tie case", assignee="dev")
+        claimed = kb.claim_task(conn, tid)
+        kb.add_comment(conn, tid, author="dev", body=f"Opened {pr_url} for review.")
+        assert kb.request_review(
+            conn, tid, summary="PR ready", reviewer="reviewer",
+            expected_run_id=claimed.current_run_id,
+        )
+        rclaim = kb.claim_review_task(conn, tid)
+        ok, implementer = kb.request_changes(
+            conn, tid, reason=f"Please address review comments on {pr_url}.",
+            expected_run_id=rclaim.current_run_id,
+        )
+        assert (ok, implementer) == (True, "dev")
+
+        # Force the identical-second tie the real-world race produces: align
+        # the PR comment's timestamp to the changes_requested event's, rather
+        # than fabricating any new comment/event.
+        event_ts = conn.execute(
+            "SELECT created_at FROM task_events WHERE task_id = ? "
+            "AND kind = 'changes_requested' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()["created_at"]
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_comments SET created_at = ? WHERE task_id = ? "
+                "AND id = (SELECT MAX(id) FROM task_comments WHERE task_id = ?)",
+                (event_ts, tid, tid),
+            )
+
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_active_pr_guard_still_fires_on_same_second_tie_with_unrelated_event(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-second tie alone must not blanket-lift ``active_pr``: the event
+    still has to be a real handoff. A same-profile no-op reassign (``dev`` ->
+    ``dev``) landing in the identical second as the PR comment stays guarded,
+    exactly as it would at any other offset (#111910) -- the tie fix widens
+    *when* a handoff counts, not *which* events do."""
+    import hermes_cli.profiles as profmod
+
+    monkeypatch.setattr(profmod, "profile_exists", lambda name: True)
+    pr_comment = "Opened https://github.com/example/repo/pull/44 for review."
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="unrelated tie", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=pr_comment)
+        assert kb.assign_task(conn, tid, "dev") is True  # no-op same-profile reassign
+
+        event_ts = conn.execute(
+            "SELECT created_at FROM task_events WHERE task_id = ? "
+            "AND kind = 'assigned' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()["created_at"]
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_comments SET created_at = ? WHERE task_id = ? "
+                "AND id = (SELECT MAX(id) FROM task_comments WHERE task_id = ?)",
+                (event_ts, tid, tid),
+            )
+
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
 def test_active_pr_guard_lifts_after_dependency_promoted_from_adhoc_review_child(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
