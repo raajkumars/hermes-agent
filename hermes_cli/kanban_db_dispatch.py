@@ -2368,18 +2368,40 @@ def check_respawn_guard(
             pr_url=match.group(0),
         ):
             return None
+        comment_ts = int(c["created_at"] or 0)
+        # Same-second tie-break: ``created_at`` is second-granularity, so a
+        # reviewer's PR-citing comment and its own handoff event (written in
+        # a separate single-row transaction immediately before or after —
+        # e.g. a REQUEST_CHANGES comment + changes_requested, or
+        # review_reopened + the "CHANGES REQUESTED: ..." comment
+        # _cmd_reopen_review appends) can land in the identical wall-clock
+        # second, making a strict ``>`` unreachable for that common shape
+        # (#111910 follow-up). But ties are NOT uniformly safe to admit: an
+        # OLD, unrelated handoff (e.g. an operator reassign from long ago)
+        # can just as easily tie with a brand-new, unrelated LATER comment
+        # under fast/batched execution, and admitting that would resurrect
+        # the exact "stale handoff excuses new work" hole #111910 closed —
+        # this is not specific to 'assigned'; request_changes on an old PR
+        # head followed by a fresh push-and-comment ties the same way.
+        # ``created_at`` alone can't order same-second rows, but every
+        # comment insert (``add_comment``) also appends a 'commented' event
+        # in the same write_txn with the identical ``created_at`` — so that
+        # event's ``id`` (task_events' own monotonic counter, not compared
+        # across tables) anchors THIS comment's true position in the event
+        # stream. A handoff event only counts on a tie if its id is at or
+        # after that anchor, i.e. it was not inserted strictly before this
+        # comment's own write.
+        anchor = conn.execute(
+            "SELECT MAX(id) AS anchor_id FROM task_events "
+            "WHERE task_id = ? AND kind = 'commented' AND created_at <= ?",
+            (task_id, comment_ts),
+        ).fetchone()
+        anchor_id = anchor["anchor_id"] if anchor else None
         events = conn.execute(
-            # Strictly after: a same-second tie stays guarded (fail closed).
-            # 'promoted' covers the ad-hoc-review-child shape: the owner
-            # self-gated on a dependency (kanban_block(kind="dependency"))
-            # after posting the PR comment, and recompute_ready promoted it
-            # back once that dependency (often the review card) finished —
-            # equivalent proof that new information arrived, independent of
-            # the built-in review lane's changes_requested event.
             "SELECT kind, payload FROM task_events "
-            "WHERE task_id = ? AND created_at > ? "
-            "AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'promoted')",
-            (task_id, int(c["created_at"] or 0)),
+            "WHERE task_id = ? AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'promoted') "
+            "AND (created_at > ? OR (created_at = ? AND ? IS NOT NULL AND id >= ?))",
+            (task_id, comment_ts, comment_ts, anchor_id, anchor_id),
         ).fetchall()
         if any(_is_handoff_event(e["kind"], e["payload"]) for e in events):
             return None
