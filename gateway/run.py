@@ -103,6 +103,11 @@ _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"|rate\s+limited\.\s+waiting\s+\d"
     rf"|retrying(?:\s+\(\d+/\d+\))?\s+in\s+\d|{EMPTY_LADDER_STATUS_PATTERN}"  # + counted '(1/3) in 6s'
     r"|max\s+retries\s+\(\d+\).*(?:trying\s+fallback|exhausted|invalid\s+responses)"
+    # Internal fallback/switch diagnostics — never surface on messaging platforms.
+    r"|rate\s+limited\s+[—-]\s+switching\s+to\s+fallback"
+    r"|model\s+fallback:"
+    r"|attempt\s+\d+\s+not\s+retryable\s+failed"
+    r"|switched\s+to\s+fallback:"
     r"|stream\s+(?:drop|drop\s+mid\s+tool-call).+retry\s+\d"
     r"|stale\s+connections\s+from\s+a\s+previous\s+provider\s+issue"
     rf"|{re.escape(COMPACTION_DONE_STATUS)}|{re.escape(COMPRESSION_REFUSED_WOULD_GROW_WARNING)}"
@@ -705,7 +710,25 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
     redacted = _redact_gateway_user_facing_secrets(str(text))
     if _looks_like_gateway_provider_error(redacted):
         return _gateway_provider_error_reply(redacted)
-    return redacted
+    # The human-facing lead ("Start a clean session with /new...") is actionable; the raw
+    # provider/engine detail riding the trailing "Provider said:"/"Details:" line is not, and
+    # leaks internals (session ids, protocol names, HTTP bodies) into chat. Drop the tail.
+    return _strip_trailing_diagnostic_detail(redacted)
+
+
+# Trailing raw-detail block appended by agent.turn_failure_copy (``Provider said:`` / ``Details:``).
+# Anchored to the END so ordinary prose citing either phrase mid-answer is untouched.
+_TRAILING_DIAGNOSTIC_DETAIL_RE = re.compile(
+    r"\n\s*\n\s*(?:Provider said|Details)\s*:.*\Z", re.IGNORECASE | re.DOTALL)
+
+
+def _strip_trailing_diagnostic_detail(text: str) -> str:
+    """Remove the trailing raw ``Provider said:``/``Details:`` block from a chat reply.
+
+    Only when the lead survives; a reply that IS the diagnostic block is left to the
+    provider-error path above rather than blanked."""
+    stripped = _TRAILING_DIAGNOSTIC_DETAIL_RE.sub("", str(text or "")).strip()
+    return stripped or str(text or "").strip()
 
 
 def _prepare_gateway_status_message(platform: Any, event_type: str, message: str, chat_type: Any = "dm") -> Optional[str]:
