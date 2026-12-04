@@ -432,6 +432,65 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         assert kb.get_task(conn, tid).status == "blocked"
 
 
+def test_deterministic_model_refusal_blocks_after_first_attempt(kanban_home, monkeypatch):
+    """A role-protocol refusal explicitly says retries cannot heal it, so the
+    dispatcher must park the card after the first worker death rather than spend
+    the task's retry budget on identical model calls."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(
+        _kbd,
+        "_worker_output_text",
+        lambda *_args, **_kwargs: (
+            "Error: MODEL CALL REFUSED: required role protocol was not received for this session. "
+            "This is a deterministic session/config problem, not a provider outage, and will fail "
+            "the exact same way on every retry. Start a new chat (/new) to continue. ("
+            + "x" * 300
+            + ")"
+        ),
+    )
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="deterministic refusal", assignee="ira", max_retries=5)
+        kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        pid = 71001
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+        conn.commit()
+        _kbd._record_worker_exit(pid, _exited_status(1))
+
+        crashed = kbd.detect_crashed_workers(conn)
+        assert tid in crashed
+        assert tid in getattr(_kbd.detect_crashed_workers, "_last_auto_blocked", [])
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.consecutive_failures == 1
+        assert "will fail the exact same way on every retry" in (task.last_failure_error or "")
+        gave_up = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,),
+        ).fetchone()
+        payload = json.loads(gave_up["payload"])
+        assert payload["deterministic_failure"] is True
+        assert payload["sticky"] is True
+
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
+def test_deterministic_model_refusal_requires_rendered_error_boundary():
+    refusal = (
+        "MODEL CALL REFUSED: required role protocol was not received for this session; "
+        "it will fail the exact same way on every retry."
+    )
+    assert kbd._is_deterministic_model_refusal(refusal)
+    assert kbd._is_deterministic_model_refusal(f"worker preamble Error: {refusal}")
+    assert not kbd._is_deterministic_model_refusal(
+        f"The worker discussed this message in prose: {refusal} before crashing elsewhere."
+    )
 
 
 def test_respawn_guard_defers_rate_limited_within_cooldown(

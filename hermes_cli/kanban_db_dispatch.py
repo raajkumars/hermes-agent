@@ -71,6 +71,25 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DETERMINISTIC_MODEL_REFUSAL_PREFIX = (
+    "model call refused: required role protocol was not received"
+)
+_DETERMINISTIC_MODEL_REFUSAL_RETRY_MARKER = (
+    "will fail the exact same way on every retry"
+)
+
+
+def _is_deterministic_model_refusal(error_text: str) -> bool:
+    """Whether the worker reported the known role-protocol retry dead end."""
+    normalized = " ".join(error_text.casefold().split())
+    begins_refusal = normalized.startswith(_DETERMINISTIC_MODEL_REFUSAL_PREFIX)
+    rendered_prefix = f"error: {_DETERMINISTIC_MODEL_REFUSAL_PREFIX}"
+    rendered_refusal = normalized.startswith(rendered_prefix) or f" {rendered_prefix}" in normalized
+    return (
+        (begins_refusal or rendered_refusal)
+        and _DETERMINISTIC_MODEL_REFUSAL_RETRY_MARKER in normalized
+    )
+
 # These messages mean the worker could not construct its profile/provider at
 # all. Retrying every card assigned to that profile only burns the retry budget,
 # so the first observed crash trips a profile-scoped breaker.
@@ -1522,16 +1541,17 @@ _LOG_CHROME = re.compile(r"[─━═╭╮╰╯│┃┌┐└┘]+|☤\s*Herm
 _LOG_NOISE_PREFIXES = ("session_id:", "Query:", "Initializing agent")
 
 
-def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
-    """Best-effort read of a dead worker's last printed text, for the board diagnostic.
+def _worker_output_text(task_id: str, board: Optional[str] = None) -> str:
+    """Best-effort read and cleanup of a dead worker's last printed text.
 
     A ``chat -q`` worker's stdout/stderr are redirected to its per-task log
     (``_default_spawn``), so when it exits without a terminal board call the
     reason is usually sitting there: the model's own explanation of why it could
-    not comply (#88603), or the rendered provider error (#46593). The reap used to
-    discard it in favour of a canned message on every retry. Trims the CLI exit
-    summary, rule lines and the ``session_id:`` trailer; returns "" (never raises)
-    on a missing/empty log.
+    not comply (#88603), or the rendered provider error (#46593). Trims the CLI
+    exit summary, rule lines and the ``session_id:`` trailer; returns "" (never
+    raises) on a missing/empty log. The full cleaned 4 KiB window is retained so
+    deterministic failures can be classified before the board diagnostic is
+    shortened.
 
     ``board`` must come from the dispatching tick: ambient current-board resolution
     is wrong for every board but the one the dispatcher thread happens to call
@@ -1552,7 +1572,12 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
         ln = _LOG_CHROME.sub("", ln).strip()
         if ln and not ln.startswith(_LOG_NOISE_PREFIXES):
             lines.append(ln)
-    return " ".join(lines)[-400:]
+    return " ".join(lines)
+
+
+def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
+    """Short worker-output diagnostic persisted on the task and crash event."""
+    return _worker_output_text(task_id, board=board)[-400:]
 
 
 @dataclass
@@ -1569,6 +1594,8 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    deterministic_failure: bool = False
+    """The worker explicitly reported a failure that every retry will repeat."""
     config_fatal: bool = False
     """The worker emitted the structured ``provider_config`` trailer cause."""
 
@@ -1590,10 +1617,14 @@ def _classify_dead_worker(
     """
     dead = _classify_dead_worker_exit(pid, claimer, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
+        full_worker_output = _worker_output_text(task_id, board=board)
+        worker_output = full_worker_output[-400:]
         if worker_output:
             dead.error_text += f" Worker's last output: {worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
+        if _is_deterministic_model_refusal(full_worker_output):
+            dead.deterministic_failure = True
+            dead.event_payload["deterministic_failure"] = True
     if task_id and _worker_log_exit_cause(task_id, board=board) == "provider_config":
         dead.config_fatal = True
         dead.event_payload["config_fatal"] = True
@@ -1957,9 +1988,9 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
 
     Protocol violations get a BOUNDED violation-only budget independent of
     ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
-    systemic same-error crashes (>= 3 identical fingerprints this tick) and
-    terminal provider errors (credential revoked, model gone — a retry cannot
-    heal them) trip immediately.
+    systemic same-error crashes (>= 3 identical fingerprints this tick),
+    terminal provider errors (credential revoked, model gone), and explicit
+    deterministic model refusals trip immediately.
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
@@ -2003,6 +2034,20 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             assignee = row["assignee"] if row is not None else None
             auto_blocked.extend(_trip_profile_config_fatal(conn, assignee, tid, error_text))
             continue
+        elif dead.deterministic_failure:
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                force_trip=True,
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={
+                    "pid": pid,
+                    "claimer": claimer,
+                    "deterministic_failure": True,
+                },
+            )
         elif dead.terminal_provider:
             # A retry cannot heal a revoked credential or a missing model, so
             # the whole ``failure_limit`` budget would be spent on identical
