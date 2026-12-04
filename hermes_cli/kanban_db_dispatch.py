@@ -71,6 +71,17 @@ _RESPAWN_BLOCKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DETERMINISTIC_MODEL_REFUSAL_MARKERS = (
+    "model call refused: required role protocol was not received",
+    "will fail the exact same way on every retry",
+)
+
+
+def _is_deterministic_model_refusal(error_text: str) -> bool:
+    """Whether the worker reported the known role-protocol retry dead end."""
+    normalized = " ".join(error_text.casefold().split())
+    return all(marker in normalized for marker in _DETERMINISTIC_MODEL_REFUSAL_MARKERS)
+
 # These messages mean the worker could not construct its profile/provider at
 # all. Retrying every card assigned to that profile only burns the retry budget,
 # so the first observed crash trips a profile-scoped breaker.
@@ -1569,6 +1580,8 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    deterministic_failure: bool = False
+    """The worker explicitly reported a failure that every retry will repeat."""
     config_fatal: bool = False
     """The worker emitted the structured ``provider_config`` trailer cause."""
 
@@ -1594,6 +1607,9 @@ def _classify_dead_worker(
         if worker_output:
             dead.error_text += f" Worker's last output: {worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
+        if _is_deterministic_model_refusal(dead.error_text):
+            dead.deterministic_failure = True
+            dead.event_payload["deterministic_failure"] = True
     if task_id and _worker_log_exit_cause(task_id, board=board) == "provider_config":
         dead.config_fatal = True
         dead.event_payload["config_fatal"] = True
@@ -1957,9 +1973,9 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
 
     Protocol violations get a BOUNDED violation-only budget independent of
     ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
-    systemic same-error crashes (>= 3 identical fingerprints this tick) and
-    terminal provider errors (credential revoked, model gone — a retry cannot
-    heal them) trip immediately.
+    systemic same-error crashes (>= 3 identical fingerprints this tick),
+    terminal provider errors (credential revoked, model gone), and explicit
+    deterministic model refusals trip immediately.
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
@@ -2003,6 +2019,20 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             assignee = row["assignee"] if row is not None else None
             auto_blocked.extend(_trip_profile_config_fatal(conn, assignee, tid, error_text))
             continue
+        elif dead.deterministic_failure:
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                force_trip=True,
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={
+                    "pid": pid,
+                    "claimer": claimer,
+                    "deterministic_failure": True,
+                },
+            )
         elif dead.terminal_provider:
             # A retry cannot heal a revoked credential or a missing model, so
             # the whole ``failure_limit`` budget would be spent on identical
