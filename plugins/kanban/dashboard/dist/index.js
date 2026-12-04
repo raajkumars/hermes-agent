@@ -652,6 +652,7 @@
     const [capabilityBlockers, setCapabilityBlockers] = useState([]);
     const [capabilityBlockersOpen, setCapabilityBlockersOpen] = useState(false);
     const [capabilityBlockersError, setCapabilityBlockersError] = useState(null);
+    const [capabilityKeyword, setCapabilityKeyword] = useState("all");
 
     const [selectedTaskId, setSelectedTaskId] = useState(null);
     const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -706,11 +707,13 @@
     }, [tenantFilter, includeArchived, board]);
 
     // Only the newest request may write state, so a slow response for the
-    // previous board cannot overwrite the current board's results.
+    // previous board or keyword cannot overwrite the current results.
+    // The server owns keyword matching; the UI never classifies `reason`.
     const capabilityBlockersSeqRef = useRef(0);
     const loadCapabilityBlockers = useCallback(function () {
       const seq = ++capabilityBlockersSeqRef.current;
-      return SDK.fetchJSON(withBoard(`${API}/saved-searches/capability-blockers`, board))
+      const url = `${API}/saved-searches/capability-blockers?keyword=${encodeURIComponent(capabilityKeyword)}`;
+      return SDK.fetchJSON(withBoard(url, board))
         .then(function (data) {
           if (seq !== capabilityBlockersSeqRef.current) return;
           setCapabilityBlockers((data && data.cards) || []);
@@ -720,7 +723,7 @@
           if (seq !== capabilityBlockersSeqRef.current) return;
           setCapabilityBlockersError(String(err && err.message ? err.message : err));
         });
-    }, [board]);
+    }, [board, capabilityKeyword]);
 
     // --- load list of boards for the switcher ------------------------------
     const loadBoardList = useCallback(function () {
@@ -1352,6 +1355,8 @@
         h(CapabilityBlockerSavedSearch, {
           cards: capabilityBlockers,
           error: capabilityBlockersError,
+          keyword: capabilityKeyword,
+          onKeyword: setCapabilityKeyword,
           open: capabilityBlockersOpen,
           onToggle: function () { setCapabilityBlockersOpen(function (open) { return !open; }); },
           onRefresh: loadCapabilityBlockers,
@@ -2653,47 +2658,46 @@
     );
   }
 
-  // Which saved-search keyword a capability blocker matched. Prefers a
-  // server-supplied ``keyword``; otherwise reads the free-text reason with its
-  // ``key=value`` measurement segments removed, because ``context_limit=`` is
-  // present on repetition blocks too and must not count as "context".
-  const CAPABILITY_KEYWORDS = ["context", "repetition"];
-  function capabilityBlockerKeyword(card) {
-    if (card && CAPABILITY_KEYWORDS.indexOf(card.keyword) >= 0) return card.keyword;
-    const prose = String((card && card.reason) || "")
-      .split(";")
-      .filter(function (seg) { return !/^\s*[\w.-]+=/.test(seg); })
-      .join(";")
-      .toLowerCase();
-    if (prose.indexOf("repetition") >= 0) return "repetition";
-    if (prose.indexOf("context") >= 0) return "context";
-    return null;
+  // Keyword filter values the server accepts (?keyword=). Matching happens
+  // server-side; the UI only displays the server's ``matched_keywords``.
+  const CAPABILITY_KEYWORD_FILTERS = ["all", "context", "repetition"];
+
+  // Where a measurement came from, as reported by the server's *_source.
+  const CAPABILITY_SOURCE_LABELS = {
+    block_reason: "from block reason",
+    model_override: "card model override",
+    model_metadata: "model catalog",
+  };
+
+  function capabilitySourceLabel(t, source) {
+    if (!source) return null;
+    return tx(t, `capabilitySource.${source}`, CAPABILITY_SOURCE_LABELS[source] || source);
+  }
+
+  // One measurement cell: value (or "not recorded" for null) plus its source.
+  function capabilityMeasurement(t, value, source, extra) {
+    const missing = value == null || value === "";
+    return [
+      missing
+        ? h("span", { key: "v", className: "hermes-kanban-capability-search-missing" },
+            tx(t, "notRecorded", "not recorded"))
+        : h("span", { key: "v" }, value),
+      extra || null,
+      missing ? null
+        : h("div", { key: "s", className: "hermes-kanban-capability-search-source" },
+            capabilitySourceLabel(t, source)),
+    ];
   }
 
   function formatTokenCount(value) {
-    return value == null ? "—" : Number(value).toLocaleString("en-US");
+    return value == null ? null : Number(value).toLocaleString("en-US");
   }
 
   function CapabilityBlockerSavedSearch(props) {
     const { t } = useI18n();
-    // Keyword toggle: both on = the whole saved search. Turning one off
-    // narrows to the other; at least one always stays on.
-    const [keywords, setKeywords] = useState(function () {
-      return { context: true, repetition: true };
-    });
     const cards = props.cards || [];
-    const visible = cards.filter(function (card) {
-      const kw = capabilityBlockerKeyword(card);
-      return kw == null ? keywords.context && keywords.repetition : !!keywords[kw];
-    });
-    function toggleKeyword(kw) {
-      setKeywords(function (prev) {
-        const next = Object.assign({}, prev, { [kw]: !prev[kw] });
-        return (next.context || next.repetition) ? next : prev;
-      });
-    }
-    const countLabel = visible.length === cards.length
-      ? String(cards.length) : `${visible.length}/${cards.length}`;
+    const keyword = props.keyword || "all";
+    const countLabel = String(cards.length);
     return h("section", { className: "hermes-kanban-capability-search" },
       h("div", { className: "hermes-kanban-capability-search-bar" },
         h("div", null,
@@ -2702,15 +2706,16 @@
             tx(t, "capabilityBlockersHint", " context exhaustion or repetition"))),
         h("div", { className: "hermes-kanban-capability-search-keywords", role: "group",
           "aria-label": tx(t, "capabilityKeywordFilter", "Blocker keyword filter") },
-          CAPABILITY_KEYWORDS.map(function (kw) {
+          CAPABILITY_KEYWORD_FILTERS.map(function (kw) {
+            const on = keyword === kw;
             return h("button", {
               key: kw, type: "button",
               className: cn("hermes-kanban-capability-search-keyword",
-                keywords[kw] && "hermes-kanban-capability-search-keyword--on"),
-              "aria-pressed": keywords[kw] ? "true" : "false",
+                on && "hermes-kanban-capability-search-keyword--on"),
+              "aria-pressed": on ? "true" : "false",
               "data-keyword": kw,
-              onClick: function () { toggleKeyword(kw); },
-            }, kw);
+              onClick: function () { if (!on) props.onKeyword(kw); },
+            }, tx(t, `capabilityKeyword.${kw}`, kw));
           })),
         h("span", { className: "hermes-kanban-capability-search-count",
           "data-testid": "capability-blocker-count" }, countLabel),
@@ -2721,32 +2726,40 @@
       ),
       props.error ? h("div", { className: "text-xs text-destructive" }, props.error) : null,
       props.open ? h("div", { className: "hermes-kanban-capability-search-list" },
-        visible.length === 0
+        cards.length === 0
           ? h("div", { className: "text-xs text-muted-foreground" },
               tx(t, "noCapabilityBlockers", "No matching capability blockers."))
           : h("table", { className: "hermes-kanban-capability-search-table" },
               h("thead", null, h("tr", null,
                 h("th", null, tx(t, "card", "Card")),
-                h("th", null, tx(t, "keyword", "Keyword")),
+                h("th", null, tx(t, "matchedKeywords", "Matched")),
                 h("th", null, tx(t, "model", "Model")),
                 h("th", { className: "num" }, tx(t, "contextLimit", "Context limit")),
                 h("th", { className: "num" }, tx(t, "measuredTokens", "Measured tokens")))),
-              h("tbody", null, visible.map(function (card) {
-                const kw = capabilityBlockerKeyword(card);
-                const pct = (card.context_limit && card.measured_token_usage != null)
-                  ? Math.round(100 * card.measured_token_usage / card.context_limit) : null;
+              h("tbody", null, cards.map(function (card) {
+                const matched = Array.isArray(card.matched_keywords) ? card.matched_keywords : [];
+                const pct = card.usage_ratio == null ? null : Math.round(100 * card.usage_ratio);
                 return [
                   h("tr", { key: card.task_id, "data-task-id": card.task_id },
                     h("td", null, h("button", {
                       className: "hermes-kanban-capability-search-task",
                       onClick: function () { props.onOpen(card.task_id); }, type: "button",
                     }, `${card.task_id} · ${card.title || tx(t, "untitled", "(untitled)")}`)),
-                    h("td", null, kw || "—"),
-                    h("td", { className: "mono" }, card.model || "—"),
-                    h("td", { className: "num" }, formatTokenCount(card.context_limit)),
-                    h("td", { className: "num" }, formatTokenCount(card.measured_token_usage),
-                      pct == null ? null
-                        : h("span", { className: "hermes-kanban-capability-search-pct" }, ` (${pct}%)`))),
+                    h("td", null, matched.map(function (kw) {
+                      return h("span", { key: kw, className: "hermes-kanban-capability-search-chip",
+                        "data-keyword": kw }, kw);
+                    })),
+                    h("td", { className: "mono" },
+                      capabilityMeasurement(t, card.model, card.model_source)),
+                    h("td", { className: "num" },
+                      capabilityMeasurement(t, formatTokenCount(card.context_limit),
+                        card.context_limit_source)),
+                    h("td", { className: "num" },
+                      capabilityMeasurement(t, formatTokenCount(card.measured_token_usage),
+                        card.measured_token_usage_source,
+                        pct == null ? null
+                          : h("span", { key: "p", className: "hermes-kanban-capability-search-pct" },
+                              ` (${pct}%)`)))),
                   h("tr", { key: card.task_id + ":reason",
                     className: "hermes-kanban-capability-search-reason-row" },
                     h("td", { colSpan: 5, className: "hermes-kanban-capability-search-reason" },
