@@ -671,7 +671,6 @@
     const reloadTimerRef = useRef(null);
     const wsRef = useRef(null);
     const wsBackoffRef = useRef(1000);
-    const wsClosedRef = useRef(false);
 
     // --- load config once ---------------------------------------------------
     useEffect(function () {
@@ -749,15 +748,20 @@
 
     useEffect(function () { loadBoardList(); }, [loadBoardList]);
 
+    // The timer reads the loaders at fire time, so a reload always uses the
+    // current filters, and scheduleReload stays stable: changing a filter
+    // does not tear down and reopen the event socket.
+    const reloadersRef = useRef(null);
+    reloadersRef.current = { loadBoard: loadBoard, loadCapabilityBlockers: loadCapabilityBlockers };
     const scheduleReload = useCallback(function () {
       if (reloadTimerRef.current) return;
       reloadTimerRef.current = setTimeout(function () {
         reloadTimerRef.current = null;
-        loadBoard();
+        reloadersRef.current.loadBoard();
         // Same debounce: a burst of block/create events refetches once.
-        loadCapabilityBlockers();
+        reloadersRef.current.loadCapabilityBlockers();
       }, 250);
-    }, [loadBoard, loadCapabilityBlockers]);
+    }, []);
 
     useEffect(function () {
       loadBoard();
@@ -774,9 +778,12 @@
     // --- WebSocket ---------------------------------------------------------
     useEffect(function () {
       if (!boardData) return undefined;
-      wsClosedRef.current = false;
+      // Per-effect flag, not a shared ref: when this effect re-runs, the
+      // previous socket's async onclose must not see "open" and reconnect a
+      // stale socket bound to the old board.
+      let closed = false;
       function openWs() {
-        if (wsClosedRef.current) return;
+        if (closed) return;
         // Build the WS URL via the host SDK so the correct auth param is used
         // in BOTH modes: single-use ?ticket= in gated OAuth mode, ?token= in
         // loopback. Reading window.__HERMES_SESSION_TOKEN__ directly (the old
@@ -792,7 +799,7 @@
         // Regression: #20879.
         if (board) wsParams.board = board;
         SDK.buildWsUrl(`${API}/events`, wsParams).then(function (url) {
-          if (wsClosedRef.current) return;
+          if (closed) return;
           let ws;
           try { ws = new WebSocket(url); } catch (_e) { return; }
           wsRef.current = ws;
@@ -815,7 +822,7 @@
             } catch (_e) { /* ignore */ }
           };
           ws.onclose = function (ev) {
-            if (wsClosedRef.current) return;
+            if (closed) return;
             if (ev && ev.code === 1008) {
               setError(tx(t, "wsAuthFailed",
                 "WebSocket auth failed — reload the page to refresh the session token."));
@@ -828,7 +835,7 @@
         }).catch(function () {
           // Ticket mint / URL build failed (e.g. session expired). Back off
           // and retry; a hard auth failure surfaces via the 1008 close path.
-          if (wsClosedRef.current) return;
+          if (closed) return;
           const delay = Math.min(wsBackoffRef.current, 30000);
           wsBackoffRef.current = Math.min(wsBackoffRef.current * 2, 30000);
           setTimeout(openWs, delay);
@@ -836,7 +843,7 @@
       }
       openWs();
       return function () {
-        wsClosedRef.current = true;
+        closed = true;
         try { wsRef.current && wsRef.current.close(); } catch (_e) { /* noop */ }
       };
     }, [!!boardData, board, scheduleReload]);
