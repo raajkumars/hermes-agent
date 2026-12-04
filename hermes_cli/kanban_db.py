@@ -972,6 +972,152 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
+-- Trigger-owned, append-only forensic ledger.  task_events is the product
+-- timeline and can be retained/pruned; this table records every ordinary SQL
+-- mutation to the board's task-scoped tables, including writes made outside
+-- the Python helpers.  SQLite has no caller identity, so direct SQL is marked
+-- explicitly rather than being silently attributed to a profile.
+CREATE TABLE IF NOT EXISTS kanban_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name  TEXT NOT NULL,
+    task_id     TEXT,
+    operation   TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT 'sqlite-trigger',
+    detail      TEXT,
+    created_at  INTEGER NOT NULL
+);
+
+-- Deleting a card must leave a durable, minimal record even after its events,
+-- runs, comments, attachments, and links have been removed.
+CREATE TABLE IF NOT EXISTS task_tombstones (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    title       TEXT,
+    status      TEXT,
+    assignee    TEXT,
+    deleted_at  INTEGER NOT NULL,
+    deleted_by  TEXT NOT NULL DEFAULT 'sqlite-trigger',
+    snapshot    TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_tasks_insert
+AFTER INSERT ON tasks BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('tasks', NEW.id, 'insert', json_object('status', NEW.status, 'title', NEW.title), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_tasks_update
+AFTER UPDATE ON tasks BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('tasks', NEW.id, 'update', json_object('old_status', OLD.status, 'new_status', NEW.status,
+           'old_assignee', OLD.assignee, 'new_assignee', NEW.assignee), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_tasks_delete
+BEFORE DELETE ON tasks BEGIN
+    INSERT INTO task_tombstones(task_id, title, status, assignee, deleted_at, snapshot)
+    VALUES (OLD.id, OLD.title, OLD.status, OLD.assignee, unixepoch(),
+            json_object('title', OLD.title, 'body', OLD.body, 'status', OLD.status,
+                        'assignee', OLD.assignee, 'created_at', OLD.created_at));
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('tasks', OLD.id, 'delete', json_object('status', OLD.status, 'title', OLD.title), unixepoch());
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_events_insert AFTER INSERT ON task_events BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_events', NEW.task_id, 'insert', json_object('kind', NEW.kind, 'event_id', NEW.id), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_events_update AFTER UPDATE ON task_events BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_events', NEW.task_id, 'update', json_object('event_id', NEW.id, 'kind', NEW.kind), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_events_delete BEFORE DELETE ON task_events BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_events', OLD.task_id, 'delete', json_object('event_id', OLD.id, 'kind', OLD.kind), unixepoch());
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_comments_insert AFTER INSERT ON task_comments BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_comments', NEW.task_id, 'insert', json_object('comment_id', NEW.id), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_comments_update AFTER UPDATE ON task_comments BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_comments', NEW.task_id, 'update', json_object('comment_id', NEW.id), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_comments_delete BEFORE DELETE ON task_comments BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_comments', OLD.task_id, 'delete', json_object('comment_id', OLD.id), unixepoch());
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_runs_insert AFTER INSERT ON task_runs BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_runs', NEW.task_id, 'insert', json_object('run_id', NEW.id, 'status', NEW.status), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_runs_update AFTER UPDATE ON task_runs BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_runs', NEW.task_id, 'update', json_object('run_id', NEW.id, 'status', NEW.status), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_runs_delete BEFORE DELETE ON task_runs BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_runs', OLD.task_id, 'delete', json_object('run_id', OLD.id, 'status', OLD.status), unixepoch());
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_attachments_insert AFTER INSERT ON task_attachments BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_attachments', NEW.task_id, 'insert', json_object('attachment_id', NEW.id), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_attachments_update AFTER UPDATE ON task_attachments BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_attachments', NEW.task_id, 'update', json_object('attachment_id', NEW.id), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_attachments_delete BEFORE DELETE ON task_attachments BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_attachments', OLD.task_id, 'delete', json_object('attachment_id', OLD.id), unixepoch());
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_links_insert AFTER INSERT ON task_links BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_links', NEW.child_id, 'insert', json_object('parent_id', NEW.parent_id), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_links_update AFTER UPDATE ON task_links BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_links', NEW.child_id, 'update',
+            json_object('old_parent_id', OLD.parent_id, 'new_parent_id', NEW.parent_id,
+                        'old_child_id', OLD.child_id, 'new_child_id', NEW.child_id), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_links_delete BEFORE DELETE ON task_links BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('task_links', OLD.child_id, 'delete', json_object('parent_id', OLD.parent_id), unixepoch());
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_notify_insert AFTER INSERT ON kanban_notify_subs BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('kanban_notify_subs', NEW.task_id, 'insert', json_object('platform', NEW.platform), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_notify_update AFTER UPDATE ON kanban_notify_subs BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('kanban_notify_subs', NEW.task_id, 'update', json_object('platform', NEW.platform), unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_notify_delete BEFORE DELETE ON kanban_notify_subs BEGIN
+    INSERT INTO kanban_audit(table_name, task_id, operation, detail, created_at)
+    VALUES ('kanban_notify_subs', OLD.task_id, 'delete', json_object('platform', OLD.platform), unixepoch());
+END;
+
+CREATE TRIGGER IF NOT EXISTS kanban_audit_no_update
+BEFORE UPDATE ON kanban_audit BEGIN
+    SELECT RAISE(ABORT, 'kanban_audit is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS kanban_audit_no_delete
+BEFORE DELETE ON kanban_audit BEGIN
+    SELECT RAISE(ABORT, 'kanban_audit is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS task_tombstones_no_update
+BEFORE UPDATE ON task_tombstones BEGIN
+    SELECT RAISE(ABORT, 'task_tombstones is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS task_tombstones_no_delete
+BEFORE DELETE ON task_tombstones BEGIN
+    SELECT RAISE(ABORT, 'task_tombstones is append-only');
+END;
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);

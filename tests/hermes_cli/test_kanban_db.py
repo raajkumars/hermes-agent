@@ -720,6 +720,47 @@ def test_delete_task_removes_task_and_cascades(kanban_home):
         assert len(kb.list_runs(conn, t)) == 0
 
 
+def test_sqlite_triggers_audit_direct_writes_and_keep_delete_tombstone(kanban_home):
+    """The forensic ledger is below the helper layer: raw SQL cannot skip it."""
+    with kbc.connect() as conn:
+        task_id = kb.create_task(conn, title="forensic", assignee="alice")
+        parent_id = kb.create_task(conn, title="parent", assignee="alice")
+        replacement_parent_id = kb.create_task(conn, title="replacement", assignee="alice")
+        conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent_id, task_id))
+        link_before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM kanban_audit").fetchone()[0]
+        conn.execute(
+            "UPDATE task_links SET parent_id=? WHERE parent_id=? AND child_id=?",
+            (replacement_parent_id, parent_id, task_id),
+        )
+        link_audit = conn.execute(
+            "SELECT detail FROM kanban_audit WHERE id > ? AND table_name='task_links' AND operation='update'",
+            (link_before,),
+        ).fetchone()
+        assert link_audit is not None
+        assert conn.execute("SELECT json_extract(?, '$.old_parent_id')", (link_audit["detail"],)).fetchone()[0] == parent_id
+        assert conn.execute("SELECT json_extract(?, '$.new_parent_id')", (link_audit["detail"],)).fetchone()[0] == replacement_parent_id
+
+        before = conn.execute("SELECT COALESCE(MAX(id), 0) FROM kanban_audit").fetchone()[0]
+        conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", ("local-only", task_id))
+        conn.execute("DELETE FROM task_events WHERE task_id=?", (task_id,))
+        assert kb.delete_task(conn, task_id)
+
+        audit = conn.execute(
+            "SELECT table_name, operation FROM kanban_audit WHERE id > ? AND task_id=? ORDER BY id",
+            (before, task_id),
+        ).fetchall()
+        assert ("tasks", "update") in {(r["table_name"], r["operation"]) for r in audit}
+        assert ("task_events", "delete") in {(r["table_name"], r["operation"]) for r in audit}
+        assert ("tasks", "delete") in {(r["table_name"], r["operation"]) for r in audit}
+        tombstone = conn.execute(
+            "SELECT title, status, assignee FROM task_tombstones WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        assert tuple(tombstone) == ("forensic", "ready", "alice")
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            conn.execute("DELETE FROM kanban_audit WHERE task_id=?", (task_id,))
+
+
 
 
 # ---------------------------------------------------------------------------
