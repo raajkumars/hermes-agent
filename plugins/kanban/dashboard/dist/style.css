@@ -1264,6 +1264,23 @@
   font-size: .8rem;
 }
 .hermes-kanban-capability-search-task:hover { text-decoration: underline; }
+.hermes-kanban-capability-search-chip {
+  display: inline-block;
+  margin: 0 .25rem .15rem 0;
+  padding: 0 .45rem;
+  border: 1px solid var(--border, #334155);
+  border-radius: 999px;
+  font-size: .7rem;
+}
+.hermes-kanban-capability-search-missing {
+  color: var(--color-muted-foreground, #888);
+  font-style: italic;
+}
+.hermes-kanban-capability-search-source {
+  color: var(--color-muted-foreground, #888);
+  font-size: .65rem;
+  font-family: inherit;
+}
 
 /* Events tab — callout style for hallucination events. */
 .hermes-kanban-event--hallucination {
