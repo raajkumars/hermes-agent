@@ -1564,7 +1564,9 @@ DEFAULT_CONFIG = {
     },
 
     "whatsapp": {
-        # reply_prefix: None = built-in header, "" disables; web_version: "2.3000.N" pins the WhatsApp Web build.
+        # reply_prefix: None = built-in "☤ *Hermes Agent*" header; "" disables; \n allowed.
+        "require_mention": True,  # require @mention/reply-to-bot/slash-command to respond in groups
+        "free_response_chats": "",  # comma-separated group JIDs answered without mention
     },
 
     "telegram": {
