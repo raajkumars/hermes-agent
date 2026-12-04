@@ -1071,7 +1071,10 @@ def _classify_dead_worker(
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
         full_worker_output = _worker_output_text(task_id, board=board)
-        worker_output = full_worker_output[-400:]
+        # Keep the established short-output seam: managed-exit reconciliation
+        # tests and integrations patch this helper independently of full-log
+        # classification.
+        worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
