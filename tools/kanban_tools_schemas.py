@@ -498,7 +498,8 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "work. When false, the worker is a classic single-shot worker."
         )), "default": False},
         "completion_contract": {**_prop("string", (
-            "Declare at creation: local-only, OWNER/REPO for PR publication, or an exact GitHub PR URL. "
+            "Declare at creation: local-only, a real <owner>/<repository> for PR publication, or an exact GitHub PR URL. "
+            "The literal placeholder OWNER/REPO is invalid. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
         )), "default": "local-only"},
         "goal_max_turns": _prop("integer", (
