@@ -1208,11 +1208,16 @@ def test_capability_blocker_saved_search_selects_current_context_or_repetition_b
     try:
         ctx = kb.create_task(conn, title="ctx", priority=9)
         rep = kb.create_task(conn, title="rep", priority=4)
+        rep_with_context_telemetry = kb.create_task(conn, title="rep telemetry", priority=3)
         stale = kb.create_task(conn, title="stale", priority=8)
         prose = kb.create_task(conn, title="prose", priority=7)
         broken = kb.create_task(conn, title="broken", priority=6)
         assert kb.block_task(conn, ctx, kind="capability", reason="Worker capability exhausted (context_window_full)")
         assert kb.block_task(conn, rep, kind="capability", reason="Model stuck in a repetition loop")
+        assert kb.block_task(
+            conn, rep_with_context_telemetry, kind="capability",
+            reason=f"repetition loop; context_limit=65536; {_CONTEXT_TOKENS}=65159",
+        )
         # An older matching reason must not resurface once a newer block supersedes it.
         assert kb.block_task(conn, stale, kind="capability", reason="context window full")
         assert kb.unblock_task(conn, stale)
@@ -1235,10 +1240,12 @@ def test_capability_blocker_saved_search_selects_current_context_or_repetition_b
         return [card["task_id"] for card in body["cards"]], body
 
     all_ids, body = ids()
-    assert all_ids == [ctx, rep]  # priority DESC
+    assert all_ids == [ctx, rep, rep_with_context_telemetry]  # priority DESC
     assert body["keyword"] == "all"
-    assert {c["task_id"]: c["matched_keywords"] for c in body["cards"]} == {ctx: ["context"], rep: ["repetition"]}
-    assert ids(keyword="repetition")[0] == [rep]
+    assert {c["task_id"]: c["matched_keywords"] for c in body["cards"]} == {
+        ctx: ["context"], rep: ["repetition"], rep_with_context_telemetry: ["repetition"],
+    }
+    assert ids(keyword="repetition")[0] == [rep, rep_with_context_telemetry]
     assert ids(keyword="context")[0] == [ctx]
     assert client.get(_CAPABILITY_SEARCH, params={"keyword": "bogus"}).status_code == 422
 
