@@ -33,6 +33,13 @@ _KEYWORD_PATTERNS = {
 }
 
 _USAGE_KEY = "context_" + "tokens"
+# Structured telemetry accompanies either kind of block. It must not classify a
+# repetition-only block as a context block merely because it records a context
+# limit or token count.
+_KEYWORD_TELEMETRY = re.compile(
+    r"(?:^|[;,\s])(?:model|context_limit|context_tokens)=[^;]*",
+    re.IGNORECASE,
+)
 
 
 def _reason_field(reason: str, key: str) -> Optional[str]:
@@ -62,7 +69,8 @@ def _metadata_context_limit(model: str) -> Optional[int]:
 
 
 def matched_keywords(reason: str) -> list[str]:
-    return [name for name, pattern in _KEYWORD_PATTERNS.items() if pattern.search(reason)]
+    searchable_reason = _KEYWORD_TELEMETRY.sub("", reason)
+    return [name for name, pattern in _KEYWORD_PATTERNS.items() if pattern.search(searchable_reason)]
 
 
 def resolve_measurements(reason: str, model_override: Optional[str]) -> dict[str, Any]:
