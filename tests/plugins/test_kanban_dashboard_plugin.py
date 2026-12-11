@@ -1086,6 +1086,7 @@ def test_capability_blocker_saved_search_selects_current_context_or_repetition_b
         rep_with_context_telemetry = kb.create_task(conn, title="rep telemetry", priority=3)
         stale = kb.create_task(conn, title="stale", priority=8)
         prose = kb.create_task(conn, title="prose", priority=7)
+        context_after_telemetry = kb.create_task(conn, title="context after telemetry", priority=5)
         broken = kb.create_task(conn, title="broken", priority=6)
         assert kb.block_task(conn, ctx, kind="capability", reason="Worker capability exhausted (context_window_full)")
         assert kb.block_task(conn, rep, kind="capability", reason="Model stuck in a repetition loop")
@@ -1098,6 +1099,12 @@ def test_capability_blocker_saved_search_selects_current_context_or_repetition_b
         assert kb.unblock_task(conn, stale)
         assert kb.block_task(conn, stale, kind="capability", reason="GPU unavailable")
         assert kb.block_task(conn, prose, kind="capability", reason="needs the Docker context of the worker")
+        assert kb.block_task(
+            conn,
+            context_after_telemetry,
+            kind="capability",
+            reason="context_limit=65536 context window full",
+        )
         assert kb.block_task(conn, broken, kind="capability", reason="context limit hit")
         with kbc.write_txn(conn):
             conn.execute(
@@ -1115,13 +1122,16 @@ def test_capability_blocker_saved_search_selects_current_context_or_repetition_b
         return [card["task_id"] for card in body["cards"]], body
 
     all_ids, body = ids()
-    assert all_ids == [ctx, rep, rep_with_context_telemetry]  # priority DESC
+    assert all_ids == [ctx, context_after_telemetry, rep, rep_with_context_telemetry]  # priority DESC
     assert body["keyword"] == "all"
     assert {c["task_id"]: c["matched_keywords"] for c in body["cards"]} == {
-        ctx: ["context"], rep: ["repetition"], rep_with_context_telemetry: ["repetition"],
+        ctx: ["context"],
+        rep: ["repetition"],
+        context_after_telemetry: ["context"],
+        rep_with_context_telemetry: ["repetition"],
     }
     assert ids(keyword="repetition")[0] == [rep, rep_with_context_telemetry]
-    assert ids(keyword="context")[0] == [ctx]
+    assert ids(keyword="context")[0] == [ctx, context_after_telemetry]
     assert client.get(_CAPABILITY_SEARCH, params={"keyword": "bogus"}).status_code == 422
 
 

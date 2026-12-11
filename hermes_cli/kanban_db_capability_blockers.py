@@ -37,7 +37,7 @@ _USAGE_KEY = "context_" + "tokens"
 # repetition-only block as a context block merely because it records a context
 # limit or token count.
 _KEYWORD_TELEMETRY = re.compile(
-    r"(?:^|[;,\s])(?:model|context_limit|context_tokens)=[^;]*",
+    r"(?:^|[;,\s])(?:model|context_limit|context_tokens)=[^;,\s]+",
     re.IGNORECASE,
 )
 
