@@ -649,6 +649,10 @@
     const [search, setSearch] = useState("");
     const [laneByProfile, setLaneByProfile] = useState(true);
     const [configApplied, setConfigApplied] = useState(false);
+    const [capabilityBlockers, setCapabilityBlockers] = useState([]);
+    const [capabilityBlockersOpen, setCapabilityBlockersOpen] = useState(false);
+    const [capabilityBlockersError, setCapabilityBlockersError] = useState(null);
+    const [capabilityKeyword, setCapabilityKeyword] = useState("all");
 
     const [selectedTaskId, setSelectedTaskId] = useState(null);
     const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -667,7 +671,6 @@
     const reloadTimerRef = useRef(null);
     const wsRef = useRef(null);
     const wsBackoffRef = useRef(1000);
-    const wsClosedRef = useRef(false);
 
     // --- load config once ---------------------------------------------------
     useEffect(function () {
@@ -702,6 +705,25 @@
         .finally(function () { setLoading(false); });
     }, [tenantFilter, includeArchived, board]);
 
+    // Only the newest request may write state, so a slow response for the
+    // previous board or keyword cannot overwrite the current results.
+    // The server owns keyword matching; the UI never classifies `reason`.
+    const capabilityBlockersSeqRef = useRef(0);
+    const loadCapabilityBlockers = useCallback(function () {
+      const seq = ++capabilityBlockersSeqRef.current;
+      const url = `${API}/saved-searches/capability-blockers?keyword=${encodeURIComponent(capabilityKeyword)}`;
+      return SDK.fetchJSON(withBoard(url, board))
+        .then(function (data) {
+          if (seq !== capabilityBlockersSeqRef.current) return;
+          setCapabilityBlockers((data && data.cards) || []);
+          setCapabilityBlockersError(null);
+        })
+        .catch(function (err) {
+          if (seq !== capabilityBlockersSeqRef.current) return;
+          setCapabilityBlockersError(String(err && err.message ? err.message : err));
+        });
+    }, [board, capabilityKeyword]);
+
     // --- load list of boards for the switcher ------------------------------
     const loadBoardList = useCallback(function () {
       return SDK.fetchJSON(withBoard(`${API}/boards`, board))
@@ -726,13 +748,20 @@
 
     useEffect(function () { loadBoardList(); }, [loadBoardList]);
 
+    // The timer reads the loaders at fire time, so a reload always uses the
+    // current filters, and scheduleReload stays stable: changing a filter
+    // does not tear down and reopen the event socket.
+    const reloadersRef = useRef(null);
+    reloadersRef.current = { loadBoard: loadBoard, loadCapabilityBlockers: loadCapabilityBlockers };
     const scheduleReload = useCallback(function () {
       if (reloadTimerRef.current) return;
       reloadTimerRef.current = setTimeout(function () {
         reloadTimerRef.current = null;
-        loadBoard();
+        reloadersRef.current.loadBoard();
+        // Same debounce: a burst of block/create events refetches once.
+        reloadersRef.current.loadCapabilityBlockers();
       }, 250);
-    }, [loadBoard]);
+    }, []);
 
     useEffect(function () {
       loadBoard();
@@ -744,12 +773,17 @@
       };
     }, [loadBoard]);
 
+    useEffect(function () { loadCapabilityBlockers(); }, [loadCapabilityBlockers]);
+
     // --- WebSocket ---------------------------------------------------------
     useEffect(function () {
       if (!boardData) return undefined;
-      wsClosedRef.current = false;
+      // Per-effect flag, not a shared ref: when this effect re-runs, the
+      // previous socket's async onclose must not see "open" and reconnect a
+      // stale socket bound to the old board.
+      let closed = false;
       function openWs() {
-        if (wsClosedRef.current) return;
+        if (closed) return;
         // Build the WS URL via the host SDK so the correct auth param is used
         // in BOTH modes: single-use ?ticket= in gated OAuth mode, ?token= in
         // loopback. Reading window.__HERMES_SESSION_TOKEN__ directly (the old
@@ -765,7 +799,7 @@
         // Regression: #20879.
         if (board) wsParams.board = board;
         SDK.buildWsUrl(`${API}/events`, wsParams).then(function (url) {
-          if (wsClosedRef.current) return;
+          if (closed) return;
           let ws;
           try { ws = new WebSocket(url); } catch (_e) { return; }
           wsRef.current = ws;
@@ -788,7 +822,7 @@
             } catch (_e) { /* ignore */ }
           };
           ws.onclose = function (ev) {
-            if (wsClosedRef.current) return;
+            if (closed) return;
             if (ev && ev.code === 1008) {
               setError(tx(t, "wsAuthFailed",
                 "WebSocket auth failed — reload the page to refresh the session token."));
@@ -801,7 +835,7 @@
         }).catch(function () {
           // Ticket mint / URL build failed (e.g. session expired). Back off
           // and retry; a hard auth failure surfaces via the 1008 close path.
-          if (wsClosedRef.current) return;
+          if (closed) return;
           const delay = Math.min(wsBackoffRef.current, 30000);
           wsBackoffRef.current = Math.min(wsBackoffRef.current * 2, 30000);
           setTimeout(openWs, delay);
@@ -809,7 +843,7 @@
       }
       openWs();
       return function () {
-        wsClosedRef.current = true;
+        closed = true;
         try { wsRef.current && wsRef.current.close(); } catch (_e) { /* noop */ }
       };
     }, [!!boardData, board, scheduleReload]);
@@ -1324,6 +1358,16 @@
               .catch(function (e) { setError(String(e.message || e)); });
           },
           onRefresh: loadBoard,
+        }),
+        h(CapabilityBlockerSavedSearch, {
+          cards: capabilityBlockers,
+          error: capabilityBlockersError,
+          keyword: capabilityKeyword,
+          onKeyword: setCapabilityKeyword,
+          open: capabilityBlockersOpen,
+          onToggle: function () { setCapabilityBlockersOpen(function (open) { return !open; }); },
+          onRefresh: loadCapabilityBlockers,
+          onOpen: setSelectedTaskId,
         }),
        selectedIds.size > 0 ? h(BulkActionBar, {
          count: selectedIds.size,
@@ -2618,6 +2662,118 @@
         size: "sm",
         title: "Clear all active filters (search, tenant, assignee, archived).",
       }, tx(t, "clearFilters", "Clear filters")),
+    );
+  }
+
+  // Keyword filter values the server accepts (?keyword=). Matching happens
+  // server-side; the UI only displays the server's ``matched_keywords``.
+  const CAPABILITY_KEYWORD_FILTERS = ["all", "context", "repetition"];
+
+  // Where a measurement came from, as reported by the server's *_source.
+  const CAPABILITY_SOURCE_LABELS = {
+    block_reason: "from block reason",
+    model_override: "card model override",
+    model_metadata: "model catalog",
+  };
+
+  function capabilitySourceLabel(t, source) {
+    if (!source) return null;
+    return tx(t, `capabilitySource.${source}`, CAPABILITY_SOURCE_LABELS[source] || source);
+  }
+
+  // One measurement cell: value (or "not recorded" for null) plus its source.
+  function capabilityMeasurement(t, value, source, extra) {
+    const missing = value == null || value === "";
+    return [
+      missing
+        ? h("span", { key: "v", className: "hermes-kanban-capability-search-missing" },
+            tx(t, "notRecorded", "not recorded"))
+        : h("span", { key: "v" }, value),
+      extra || null,
+      missing ? null
+        : h("div", { key: "s", className: "hermes-kanban-capability-search-source" },
+            capabilitySourceLabel(t, source)),
+    ];
+  }
+
+  function formatTokenCount(value) {
+    return value == null ? null : Number(value).toLocaleString("en-US");
+  }
+
+  function CapabilityBlockerSavedSearch(props) {
+    const { t } = useI18n();
+    const cards = props.cards || [];
+    const keyword = props.keyword || "all";
+    const countLabel = String(cards.length);
+    return h("section", { className: "hermes-kanban-capability-search" },
+      h("div", { className: "hermes-kanban-capability-search-bar" },
+        h("div", null,
+          h("strong", null, tx(t, "capabilityBlockers", "Capability blockers")),
+          h("span", { className: "hermes-kanban-capability-search-hint" },
+            tx(t, "capabilityBlockersHint", " context exhaustion or repetition"))),
+        h("div", { className: "hermes-kanban-capability-search-keywords", role: "group",
+          "aria-label": tx(t, "capabilityKeywordFilter", "Blocker keyword filter") },
+          CAPABILITY_KEYWORD_FILTERS.map(function (kw) {
+            const on = keyword === kw;
+            return h("button", {
+              key: kw, type: "button",
+              className: cn("hermes-kanban-capability-search-keyword",
+                on && "hermes-kanban-capability-search-keyword--on"),
+              "aria-pressed": on ? "true" : "false",
+              "data-keyword": kw,
+              onClick: function () { if (!on) props.onKeyword(kw); },
+            }, tx(t, `capabilityKeyword.${kw}`, kw));
+          })),
+        h("span", { className: "hermes-kanban-capability-search-count",
+          "data-testid": "capability-blocker-count" }, countLabel),
+        h(Button, { size: "sm", onClick: props.onRefresh,
+          title: "Refresh context/repetition capability blockers." }, tx(t, "refresh", "Refresh")),
+        h(Button, { size: "sm", onClick: props.onToggle },
+          props.open ? tx(t, "hide", "Hide") : tx(t, "show", "Show")),
+      ),
+      props.error ? h("div", { className: "text-xs text-destructive" }, props.error) : null,
+      props.open ? h("div", { className: "hermes-kanban-capability-search-list" },
+        cards.length === 0
+          ? h("div", { className: "text-xs text-muted-foreground" },
+              tx(t, "noCapabilityBlockers", "No matching capability blockers."))
+          : h("table", { className: "hermes-kanban-capability-search-table" },
+              h("thead", null, h("tr", null,
+                h("th", null, tx(t, "card", "Card")),
+                h("th", null, tx(t, "matchedKeywords", "Matched")),
+                h("th", null, tx(t, "model", "Model")),
+                h("th", { className: "num" }, tx(t, "contextLimit", "Context limit")),
+                h("th", { className: "num" }, tx(t, "measuredTokens", "Measured tokens")))),
+              h("tbody", null, cards.map(function (card) {
+                const matched = Array.isArray(card.matched_keywords) ? card.matched_keywords : [];
+                const pct = card.usage_ratio == null ? null : Math.round(100 * card.usage_ratio);
+                return [
+                  h("tr", { key: card.task_id, "data-task-id": card.task_id },
+                    h("td", null, h("button", {
+                      className: "hermes-kanban-capability-search-task",
+                      onClick: function () { props.onOpen(card.task_id); }, type: "button",
+                    }, `${card.task_id} · ${card.title || tx(t, "untitled", "(untitled)")}`)),
+                    h("td", null, matched.map(function (kw) {
+                      return h("span", { key: kw, className: "hermes-kanban-capability-search-chip",
+                        "data-keyword": kw }, kw);
+                    })),
+                    h("td", { className: "mono" },
+                      capabilityMeasurement(t, card.model, card.model_source)),
+                    h("td", { className: "num" },
+                      capabilityMeasurement(t, formatTokenCount(card.context_limit),
+                        card.context_limit_source)),
+                    h("td", { className: "num" },
+                      capabilityMeasurement(t, formatTokenCount(card.measured_token_usage),
+                        card.measured_token_usage_source,
+                        pct == null ? null
+                          : h("span", { key: "p", className: "hermes-kanban-capability-search-pct" },
+                              ` (${pct}%)`)))),
+                  h("tr", { key: card.task_id + ":reason",
+                    className: "hermes-kanban-capability-search-reason-row" },
+                    h("td", { colSpan: 5, className: "hermes-kanban-capability-search-reason" },
+                      card.reason)),
+                ];
+              }))),
+      ) : null,
     );
   }
 
