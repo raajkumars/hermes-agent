@@ -1131,12 +1131,29 @@ class _CrashSweep:
     exited_hook_payloads: list[dict] = field(default_factory=list)
 
 
+def _mark_workspace_unsaved_work(workspaces: object, session: Mapping[str, Any]) -> None:
+    """Record whether each crashed-worker workspace changed after its checkpoint."""
+    if not isinstance(workspaces, list):
+        return
+    reference = _kb._to_epoch(session.get("last_save"))
+    if reference is None:
+        reference = _kb._to_epoch(session.get("started_at"))
+    for workspace in workspaces:
+        if not isinstance(workspace, dict):
+            continue
+        metadata = workspace.get("metadata")
+        last_saved = _kb._to_epoch(metadata.get("last_saved")) if isinstance(metadata, dict) else None
+        workspace["has_unsaved_work"] = (
+            reference is not None and last_saved is not None and last_saved > reference
+        )
+
+
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, current_run_id "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1158,10 +1175,25 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             if owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
                 continue
 
+            session: dict[str, Any] = {"started_at": _kb._row_get(row, "started_at")}
+            workspaces: object = None
+            current_run_id = _kb._row_get(row, "current_run_id")
+            if current_run_id is not None:
+                run = conn.execute(
+                    "SELECT started_at, metadata FROM task_runs WHERE id = ?", (current_run_id,)
+                ).fetchone()
+                if run is not None:
+                    session.update(_kb._json_dict(_kb._row_get(run, "metadata")))
+                    session["started_at"] = _kb._row_get(run, "started_at")
+                    workspaces = session.get("workspaces")
+            _mark_workspace_unsaved_work(workspaces, session)
+
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            if isinstance(workspaces, list):
+                dead.event_payload["workspaces"] = workspaces
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
