@@ -90,6 +90,36 @@ def test_cmd_gc_retention_bounds(board, days, expect_rc, expect_kept):
     assert log.exists() is expect_kept
     assert (ws / "scratch.txt").exists() is (expect_rc != 0)
 
+
+def test_cmd_gc_keeps_workspace_with_recorded_unsaved_work(board):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="archived with unsaved work")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        workspace = kb.workspaces_root() / tid
+        workspace.mkdir(parents=True)
+        unsaved = workspace / "unsaved.txt"
+        unsaved.write_text("keep me", encoding="utf-8")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='archived', workspace_kind='scratch', workspace_path=? "
+                "WHERE id=?",
+                (str(workspace), tid),
+            )
+            conn.execute(
+                "UPDATE task_runs SET metadata=? WHERE id=?",
+                (
+                    json.dumps(
+                        {"workspaces": [{"path": str(workspace), "has_unsaved_work": True}]}
+                    ),
+                    claimed.current_run_id,
+                ),
+            )
+
+    assert kanban_ops._cmd_gc(_args()) == 0
+    assert unsaved.read_text(encoding="utf-8") == "keep me"
+
+
 @pytest.mark.parametrize(
     ("days", "expected"),
     [

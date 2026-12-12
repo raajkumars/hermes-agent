@@ -53,6 +53,25 @@ _ACTIVE_CHILDREN_SQL = (
 _WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
 
 
+def _has_unsaved_workspace_state(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Whether any recorded run says this task still owns unsaved workspace work."""
+    rows = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? ORDER BY id DESC",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        metadata = _kb._json_dict(_kb._row_get(row, "metadata"))
+        workspaces = metadata.get("workspaces")
+        if not isinstance(workspaces, list):
+            continue
+        if any(
+            isinstance(workspace, dict) and workspace.get("has_unsaved_work") is True
+            for workspace in workspaces
+        ):
+            return True
+    return False
+
+
 def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
     """``git -C repo_root args``; never raises on a non-zero exit.
 
@@ -369,6 +388,13 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # parent scratch cleanup (e.g. a 'dir' child of a scratch parent).
             # See #33774.
             _try_cleanup_parent_workspaces(conn, task_id)
+            return
+        # Never delete workspaces with unsaved changes to prevent data loss
+        if _has_unsaved_workspace_state(conn, task_id):
+            _kb._log.info(
+                "Preserving %s workspace for task %s: reclaimed run recorded unsaved work at %s",
+                kind, task_id, path,
+            )
             return
         # Defer while any child is not yet terminal so it can still read
         # handoff artifacts from this workspace.

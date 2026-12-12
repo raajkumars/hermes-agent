@@ -317,6 +317,8 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             "WHERE status = 'archived'"
         ).fetchall()
         for row in rows:
+            if kbw._has_unsaved_workspace_state(conn, row["id"]):
+                continue
             if row["workspace_kind"] == "worktree":
                 # Backstop for worktrees that escaped the completion/archive hook.
                 # Same safety predicate: only clean, fully-pushed worktrees go.

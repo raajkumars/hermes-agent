@@ -427,6 +427,43 @@ def test_dead_worker_reap_marks_only_workspaces_saved_after_session_checkpoint(
         assert [workspace["has_unsaved_work"] for workspace in recovered] == expected
 
 
+def test_reclaimed_workspace_with_unsaved_work_survives_archive_cleanup(kanban_home, monkeypatch):
+    """A crash-reclaimed scratch workspace is never deleted while its run says work is unsaved."""
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="preserve unsaved workspace", assignee="a")
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        workspace = kbw.resolve_workspace(task)
+        kbw.set_workspace_path(conn, tid, workspace)
+        unsaved = workspace / "unsaved.txt"
+        unsaved.write_text("do not delete", encoding="utf-8")
+        claimed = kb.claim_task(conn, tid, claimer=f"{host}:worker")
+        assert claimed is not None and claimed.current_run_id is not None
+        metadata = {
+            "last_save": 100,
+            "workspaces": [
+                {"path": str(workspace), "metadata": {"last_saved": 101}},
+            ],
+        }
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, started_at=? WHERE id=?",
+            (998002, 100, tid),
+        )
+        conn.execute(
+            "UPDATE task_runs SET started_at=?, metadata=? WHERE id=?",
+            (100, json.dumps(metadata), claimed.current_run_id),
+        )
+        conn.commit()
+
+        assert tid in kbd.detect_crashed_workers(conn)
+        assert kb.archive_task(conn, tid)
+
+    assert unsaved.read_text(encoding="utf-8") == "do not delete"
+
+
 @pytest.mark.parametrize("lane", ["ready", "review"])
 def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_home, monkeypatch, lane):
     """A worker that exits ``KANBAN_TERMINAL_PROVIDER_EXIT_CODE`` (credential revoked, model
